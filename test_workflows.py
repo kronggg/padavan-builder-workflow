@@ -193,5 +193,28 @@ class TestForceLogic(unittest.TestCase):
     def test_pending_nonzero_force_true_continues(self):
         self.assertFalse(self._should_exit_early(3, "true"))
 
+class TestMainBranchMigration(unittest.TestCase):
+    def test_dispatch_watch_removed(self):
+        self.assertFalse(os.path.exists(".github/workflows/dispatch-watch.yml"))
+
+    def test_no_beta_refs_in_workflows(self):
+        wf_dir = ".github/workflows"
+        for name in sorted(os.listdir(wf_dir)):
+            if not name.endswith((".yml", ".yaml")):
+                continue
+            with self.subTest(file=name):
+                with open(os.path.join(wf_dir, name), encoding="utf-8") as fh:
+                    text = fh.read()
+                self.assertNotRegex(text, r"\bbeta\b", f"{name}: остались ссылки на beta")
+
+    def test_readme_documents_mi4_and_main(self):
+        with open("README.md", encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("MI-4", text)
+        self.assertIn("mi-4.config", text)
+        self.assertIn("--ref main", text)
+        self.assertNotIn("dispatch-watch", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -8,7 +8,7 @@
 
 ## Возможности
 
-- **Независимые сборки** — отдельные job (rm-ac2100, mi-3, mi-r3gv2) под каждую модель, со своим `.config` и проверкой partition limit. Возможность запускать сборку выбранной модели или всех разом.
+- **Независимые сборки** — отдельные job (rm-ac2100, mi-3, mi-r3gv2, mi-4) под каждую модель, со своим `.config` и проверкой partition limit. Возможность запускать сборку выбранной модели или всех разом.
 - **Единый Release** — после всех успешных сборок: один GitHub Release со всеми прошивками, конфигами и общим changelog
 - **Автоматический changelog** — категоризация upstream-коммитов (Добавлено/Исправлено/Обновлено/Удалено/Прочее)
 - **Мониторинг upstream** — ежедневная проверка новых коммитов с фильтрацией meaningful/trivial
@@ -25,23 +25,17 @@
 | Xiaomi RM-AC2100 | `configs/rm-ac2100.config` | MT7621 | 128 MB NAND | 20 MB |
 | Xiaomi Mi Router 3 | `configs/mi-3.config` | MT7620 | 128 MB NAND | 16 MB |
 | Xiaomi Mi Router 4A Gigabit (R4A/R3Gv2) | `configs/mi-r3gv2.config` | MT7621 | 16 MB SPI | 15.4 MB |
+| Xiaomi Mi Router 4 (MI-4) | `configs/mi-4.config` | MT7621 | 128 MB NAND | 20 MB |
 
 ## Триггеры сборки
 
 | Событие | Ветка | Действие | Когда |
 |---|---|---|---|
-| `dispatch-watch` (cron 08:05 MSK) | `main` | Запускает `watch-upstream.yml` на `beta` | Ежедневно |
-| `watch-upstream` (cron 08:05 MSK) | `beta` | Мониторинг upstream → dispatch сборки | В понедельник или при urgency |
-| `workflow_dispatch` (model=all) | `beta` | Полная сборка + Release + finalize | Ручной запуск / авто — от watch-upstream |
+| `watch-upstream` (cron 08:05 MSK) | `main` | Мониторинг upstream → dispatch сборки | Ежедневно; сборка в понедельник или при urgency |
+| `workflow_dispatch` (model=all) | `main` | Полная сборка + Release + finalize | Ручной запуск / авто — от watch-upstream |
 | `push` на тег `v*` | — | Полная сборка + Release | Ручной релиз |
 
-> **Почему два файла.** GitHub запускает `schedule` только если файл воркфлоу есть
-> на **default branch** (`main`). Вся логика автосборки живёт в `beta`. Поэтому на
-> `main` лежит тонкий `dispatch-watch.yml`, который ничего не собирает — он только
-> вызывает `watch-upstream.yml` на `beta`. Когда `beta` смержится в `main`, файл
-> станет лишним и его нужно удалить.
-
-Автосборка запускается из `watch-upstream.yml` через `gh workflow run build.yml --ref beta` — без тегов. `build.yml`, `configs/` и `.upstream/` живут только в ветке `beta`.
+Автосборка запускается из `watch-upstream.yml` через `gh workflow run build.yml --ref main` — без тегов. Вся логика и состояние (`configs/`, `.upstream/`) живут в `main`.
 
 ## Как работает changelog
 
@@ -56,11 +50,11 @@
 
 ## Мониторинг upstream
 
-`watch-upstream.yml` — ежедневно в 08:05 MSK (запускается dispatcher'ом с `main`):
+`watch-upstream.yml` — ежедневно в 08:05 MSK по расписанию в `main`:
 1. Берёт baseline из `.upstream/last-built` (реально собранное), `.upstream/checked` — верхняя граница осмотренного
 2. **Meaningful** — изменения в libs/user/linux-3.4.x/boards/toolchain
 3. **Urgency** — при CVE/security — сборка в тот же день
-4. В понедельник (или при urgency): если есть pending и сборка уже не идёт — диспатчит `build.yml` на `beta`
+4. В понедельник (или при urgency): если есть pending и сборка уже не идёт — диспатчит `build.yml` на `main`
 
 ### `pending` — производное состояние
 
@@ -85,7 +79,7 @@
 Запустить проверку вне понедельника, не дожидаясь cron:
 
 ```bash
-gh workflow run watch-upstream.yml --repo <owner>/<repo> --ref beta -f force=true
+gh workflow run watch-upstream.yml --repo <owner>/<repo> --ref main -f force=true
 ```
 
 `force=true` игнорирует правило понедельника. `model=<name>` — собрать одну модель
@@ -93,7 +87,7 @@ gh workflow run watch-upstream.yml --repo <owner>/<repo> --ref beta -f force=tru
 
 ## Версионирование
 
-Теги: `vYYYY.MM.DD`. При urgency: `vYYYY.MM.DD-urgency`.
+Теги: `vYYYY.MM.DD`. При urgency сборка запускается внепланово в тот же день.
 
 ## Структура
 
@@ -105,10 +99,6 @@ gh workflow run watch-upstream.yml --repo <owner>/<repo> --ref beta -f force=tru
 ├── watch-upstream.yml         — мониторинг nilabsent/padavan-ng
 └── close-inappropriate-pr.yml — защита от PR с build.config
 
-main/.github/workflows/
-└── dispatch-watch.yml         — cron-шим: запускает watch-upstream на beta
-                                 (нужен, пока default branch = main)
-
 .upstream/
 ├── checked                    — последний проверенный SHA
 ├── pending                    — meaningful SHA от last-built (пересчёт каждый запуск)
@@ -116,13 +106,20 @@ main/.github/workflows/
 configs/
 ├── rm-ac2100.config
 ├── mi-3.config
-└── mi-r3gv2.config
+├── mi-r3gv2.config
+└── mi-4.config
 docs/
 ├── FAQ.md                     — добавление моделей
 ├── README.md / ru/README.md  — оригинальные README (en/ru)
 └── misc/                      — скриншоты
 variables                      — репозиторий, тулчейн, темы
 ```
+
+## Уведомления о релизах
+
+GitHub присылает email при публикации нового Release, если для репозитория включён
+**Watch → Custom → Releases** (или All Activity). Настройка применяется к этому
+репозиторию; подписка на родительский форк не покрывает релизы этого репо.
 
 ## Добавление новой модели
 

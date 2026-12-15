@@ -3,7 +3,7 @@ name: Build toolchain image
 on:
   workflow_dispatch:
   push:
-    branches: [beta]
+    branches: [main]
     paths:
       - 'Dockerfile'
       - '.github/workflows/build-image.yml'

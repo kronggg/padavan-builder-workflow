@@ -58,7 +58,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: beta
+        ref: main
         # Полная история: ниже делаем rebase-ретрай, а shallow-клон его не переживёт.
         fetch-depth: 0
 
@@ -233,12 +233,12 @@ jobs:
           -m "last-built, last-fork и pending обновлены одним коммитом."
 
         for i in 1 2 3 4 5; do
-          if git push origin "HEAD:beta"; then
-            echo "Pushed .upstream state to beta"
+          if git push origin "HEAD:main"; then
+            echo "Pushed .upstream state to main"
             exit 0
           fi
-          echo "Push rejected (attempt $i), rebasing on origin/beta"
-          git pull --rebase --autostash origin beta
+          echo "Push rejected (attempt $i), rebasing on origin/main"
+          git pull --rebase --autostash origin main
         done
 
         echo "::error::Не удалось отправить .upstream state после 5 попыток"
@@ -249,7 +249,7 @@ jobs:
       with:
         tag_name: ${{ env.RELEASE_TAG }}
         name: Padavan ${{ env.RELEASE_TAG }}
-        target_commitish: beta
+        target_commitish: main
         body_path: CHANGELOG.md
         files: release/*
         make_latest: true
