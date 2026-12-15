@@ -2,87 +2,254 @@ name: Build firmware
 
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: 'Model to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - rm-ac2100
+          - mi-3
+          - mi-r3gv2
+          - mi-4
   push:
     tags:
-      - '*'
+      - 'v*'
+
+permissions:
+  contents: write
+  packages: read
 
 jobs:
-  build:
+  rm-ac2100:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == 'rm-ac2100' }}
+    uses: ./.github/workflows/build-one.yml
+    with:
+      model: rm-ac2100
+
+  mi-3:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == 'mi-3' }}
+    uses: ./.github/workflows/build-one.yml
+    with:
+      model: mi-3
+
+  mi-r3gv2:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == 'mi-r3gv2' }}
+    uses: ./.github/workflows/build-one.yml
+    with:
+      model: mi-r3gv2
+
+  mi-4:
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.model == 'all' || github.event.inputs.model == 'mi-4' }}
+    uses: ./.github/workflows/build-one.yml
+    with:
+      model: mi-4
+
+  finalize:
+    if: ${{ (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || (github.event_name == 'workflow_dispatch' && github.event.inputs.model == 'all') }}
+    needs: [rm-ac2100, mi-3, mi-r3gv2, mi-4]
     runs-on: ubuntu-latest
-    container: registry.gitlab.com/hadzhioglu/padavan-ng
-    defaults: { run: { shell: bash } }
+    defaults:
+      run:
+        shell: bash
+
     steps:
     - uses: actions/checkout@v4
+      with:
+        ref: main
+        # Полная история: ниже делаем rebase-ретрай, а shallow-клон его не переживёт.
+        fetch-depth: 0
+
+    - name: Compute release tag
+      run: |
+        if [[ "${{ github.ref_type }}" == "tag" ]]; then
+          TAG="${{ github.ref_name }}"
+        else
+          TAG="v$(date -u +%Y.%m.%d)"
+        fi
+        echo "RELEASE_TAG=$TAG" >> $GITHUB_ENV
+        echo "Release tag: $TAG"
 
     - name: Get variables
       run: |
-        sed -i 's|\r$||g' variables build.config
-        . <(cat variables build.config)
-        PADAVAN_THEMES="${PADAVAN_THEMES[*]}"
-        for v in "${!PADAVAN_@}" "${!CONFIG_@}"; do
+        . <(cat variables)
+        for v in "${!PADAVAN_@}"; do
           echo "$v=${!v}" >> $GITHUB_ENV
         done
 
-    - name: Download sources and toolchain
+    - name: Generate changelog
       run: |
-        git config --global --add safe.directory '*'
-        git clone -b "$PADAVAN_BRANCH" "$PADAVAN_REPO"
-        git -C padavan-ng checkout "$PADAVAN_COMMIT"
-        wget -qO- "$PADAVAN_TOOLCHAIN_URL" | tar -C padavan-ng --zstd -xf -
+        ROOT="$PWD"
+        PREV_UP=$(cat .upstream/last-built 2>/dev/null || true)
+        PREV_FORK=$(cat .upstream/last-fork 2>/dev/null || true)
+        CUR_FORK=$(git rev-parse HEAD)
+        CUR_FORK_DATE=$(git log -1 --format='%ad' --date=short HEAD)
 
-    - name: Install themes
-      run: |
-        if [[ -n $PADAVAN_THEMES ]]; then
-          git clone --depth 1 -b "$PADAVAN_THEMES_BRANCH" "$PADAVAN_THEMES_REPO" themes
-          cp -r themes/common-theme themes/jquery.js padavan-ng/trunk/user/www/n56u_ribbon_fixed
+        # Клон ТОЛЬКО для чтения истории: --no-checkout + --filter=blob:none.
+        # Замерено на этом репозитории (1664 коммита, 76k файлов):
+        #   полный клон        61 с  2.7 GB
+        #   --filter=blob:none 45 с  2.0 GB  (всё равно разворачивает файлы)
+        #   + --no-checkout     2 с  7 MB   ← используем этот
+        # Файлы для changelog не нужны: работают только git log, rev-list,
+        # cat-file -e, rev-parse — всё это живёт в объектах коммитов/деревьев.
+        # Глубину НЕ ограничиваем (--depth отрезал бы базовый коммит прошлой сборки).
+        git clone --filter=blob:none --no-checkout -b "$PADAVAN_BRANCH" "$PADAVAN_REPO" upstream-log
+        CUR_COMMIT=$(git -C upstream-log rev-parse HEAD)
+        CUR_DATE=$(git -C upstream-log log -1 --format='%ad' --date=short HEAD)
+        echo "CUR_COMMIT=$CUR_COMMIT" >> "${GITHUB_ENV:-/dev/null}"
 
-          for theme in $PADAVAN_THEMES; do
-            echo "Installing $theme theme"
-            cp -r "themes/$theme-theme" padavan-ng/trunk/user/www/n56u_ribbon_fixed
-          done
+        CH="$ROOT/CHANGELOG.md"
+        {
+          echo "# Changelog — $(date -u '+%Y-%m-%d')"
+          echo ""
+          echo "Сборка: \`${CUR_FORK:0:10}\` (${CUR_FORK_DATE})"
+          echo "Upstream: nilabsent/padavan-ng \`${CUR_COMMIT:0:10}\` (${CUR_DATE})"
+          echo ""
+        } > "$CH"
+
+        ############################################################
+        # 1. Изменения самой сборки (конфиги, workflow, скрипты)
+        #    Это то, что делает релизы отличными друг от друга даже
+        #    при неизменном upstream.
+        ############################################################
+        echo "## Изменения сборки" >> "$CH"
+        echo "" >> "$CH"
+
+        if [[ -z "$PREV_FORK" ]]; then
+          echo "Первая сборка с фиксацией базовой точки — список изменений появится со следующего релиза." >> "$CH"
+          echo "" >> "$CH"
+        elif ! git cat-file -e "${PREV_FORK}^{commit}" 2>/dev/null; then
+          echo "Базовая точка \`${PREV_FORK:0:10}\` недоступна — сравнение сборок невозможно." >> "$CH"
+          echo "" >> "$CH"
+        else
+          # Служебные коммиты (.upstream/*) — не изменения сборки: их пишет сам
+          # пайплайн, и в релизных заметках они только шумят. Отсекаем по путям.
+          CHANGED_PATHS=$(git diff --name-only "${PREV_FORK}..${CUR_FORK}" -- . ':(exclude).upstream' 2>/dev/null || true)
+          if [[ -z "$CHANGED_PATHS" ]]; then
+            echo "Конфигурация сборки не менялась с \`${PREV_FORK:0:10}\`." >> "$CH"
+            echo "" >> "$CH"
+          else
+            echo "Базовая точка: \`${PREV_FORK:0:10}\`" >> "$CH"
+            echo "" >> "$CH"
+            echo "Изменённые файлы:" >> "$CH"
+            echo "" >> "$CH"
+            echo '```' >> "$CH"
+            # --name-status читает только деревья, без содержимого файлов.
+            # --stat потребовал бы дозагрузки blob'ов в частичном клоне.
+            git diff --name-status "${PREV_FORK}..${CUR_FORK}" -- . ':(exclude).upstream' >> "$CH" || true
+            echo '```' >> "$CH"
+            echo "" >> "$CH"
+            echo "Коммиты:" >> "$CH"
+            echo "" >> "$CH"
+            git log --format='- %s (`%h`)' "${PREV_FORK}..${CUR_FORK}" \
+              -- . ':(exclude).upstream' >> "$CH" || true
+            echo "" >> "$CH"
+          fi
         fi
 
-    - name: Run custom pre-build script
-      run: '[[ -f pre-build.sh ]] && . pre-build.sh || :'
+        ############################################################
+        # 2. Изменения upstream
+        ############################################################
+        echo "## Изменения upstream" >> "$CH"
+        echo "" >> "$CH"
 
-    - name: Build firmware
-      run: |
-        cp build.config padavan-ng/trunk/.config
-        cd padavan-ng/trunk
-        ./clear_tree.sh
-        ./build_firmware.sh
+        if [[ -z "$PREV_UP" ]]; then
+          echo "Предыдущая версия отсутствует — это первая сборка в данном форке." >> "$CH"
+          echo "" >> "$CH"
+        elif ! git -C upstream-log cat-file -e "${PREV_UP}^{commit}" 2>/dev/null; then
+          echo "Предыдущий коммит \`${PREV_UP:0:10}\` не найден в истории upstream." >> "$CH"
+          echo "" >> "$CH"
+        else
+          UP_DELTA=$(git -C upstream-log log --oneline "${PREV_UP}..HEAD" 2>/dev/null || true)
+          if [[ -z "$UP_DELTA" ]]; then
+            echo "Изменений нет: upstream остался на \`${PREV_UP:0:10}\`." >> "$CH"
+            echo "" >> "$CH"
+          else
+            echo "Коммитов: $(git -C upstream-log rev-list --count "${PREV_UP}..HEAD" 2>/dev/null || echo '?')" >> "$CH"
+            echo "" >> "$CH"
 
-        FW_FILE_NAME="$(find images -type f -regextype posix-extended -iregex ".*\.(trx|bin)$" \
-                        -printf "%T@\t%f\n" | sort -V | tail -1 | cut -f2)"
-        [[ -n $FW_FILE_NAME ]] || { echo "Firmware file not found"; exit 1; }
-        echo "FW_FILE_NAME=$FW_FILE_NAME" >> $GITHUB_ENV
+            echo "### Добавлено" >> "$CH"
+            git -C upstream-log log --format='- %s' "${PREV_UP}..HEAD" | grep -iE '(add(ing|ed| support)?|new)' >> "$CH" || true
+            echo "" >> "$CH"
 
-    - name: Run custom post-build script
-      run: '[[ -f post-build.sh ]] && . post-build.sh || :'
+            echo "### Исправлено" >> "$CH"
+            git -C upstream-log log --format='- %s' "${PREV_UP}..HEAD" | grep -iE '(fix(ing|ed)?|bugfix|correct)' >> "$CH" || true
+            echo "" >> "$CH"
 
-    - name: Prepare artifacts
-      run: |
-        cp "padavan-ng/trunk/images/$FW_FILE_NAME" .
-        echo "BUILD_TIMESTAMP=$(date '+%Y.%m.%d_%H.%M.%S')" >> $GITHUB_ENV
+            echo "### Обновлено" >> "$CH"
+            git -C upstream-log log --format='- %s' "${PREV_UP}..HEAD" | grep -iE '(updat(ing|ed)|bump|revert)' >> "$CH" || true
+            echo "" >> "$CH"
 
-    - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+            echo "### Удалено" >> "$CH"
+            git -C upstream-log log --format='- %s' "${PREV_UP}..HEAD" | grep -iE '(delet(ing|ed)|remove|removing|drop)' >> "$CH" || true
+            echo "" >> "$CH"
+
+            echo "### Прочее" >> "$CH"
+            git -C upstream-log log --format='- %s' "${PREV_UP}..HEAD" | grep -viE '(add(ing|ed| support)?|new|fix(ing|ed)?|bugfix|correct|updat(ing|ed)|bump|revert|delet(ing|ed)|remove|removing|drop)' >> "$CH" || true
+            echo "" >> "$CH"
+          fi
+        fi
+
+        echo "--- Итоговый CHANGELOG.md ---"
+        cat "$CH"
+    - name: Download build artifacts
+      uses: actions/download-artifact@v4
       with:
-        name: padavan-ng_${{ env.CONFIG_VENDOR }}_${{ env.CONFIG_FIRMWARE_PRODUCT_ID }}_${{ env.BUILD_TIMESTAMP }}
-        retention-days: 7
-        path: |
-          ${{ env.FW_FILE_NAME }}
-          build.config
+        path: firmware
 
-    - name: Check firmware size
+    - name: Collect firmware files
       run: |
-        partitions=padavan-ng/trunk/configs/boards/$CONFIG_VENDOR/$CONFIG_FIRMWARE_PRODUCT_ID/partitions.config
-        max_fw_size="$(awk '/Firmware/ { getline; getline; sub(",", ""); print strtonum($2); }' "$partitions")"
-        fw_size="$(stat -c %s "$FW_FILE_NAME")"
+        mkdir -p release
+        find firmware -type f \( -name '*.trx' -o -name '*.config' -o -name 'CHANGELOG-*.md' \) -exec cp {} release/ \;
+        cp CHANGELOG.md release/
+        ls -la release/
 
-        if ((fw_size > max_fw_size)); then
-          fw_size_fmtd="$(numfmt --grouping "$fw_size") bytes"
-          max_fw_size_fmtd="$(numfmt --grouping "$max_fw_size") bytes"
-          echo "Firmware size ($fw_size_fmtd) exceeds max size ($max_fw_size_fmtd) for your target device"
-          exit 1
+    - name: Commit .upstream state (last-built + clear pending)
+      run: |
+        # last-built и pending обновляем ОДНИМ коммитом.
+        # Гонка с watch-upstream: он тоже пишет в .upstream/*, поэтому пуш
+        # ретраим с rebase. Иначе либо мы, либо он получим non-fast-forward.
+        git config user.name 'padavan-builder'
+        git config user.email '<>'
+
+        # last-fork — базовая точка для секции «Изменения сборки» следующего релиза.
+        # Пишем её тем же коммитом, что и last-built: рассинхрон двух половин
+        # состояния дал бы ложный changelog на следующей сборке.
+        CUR_FORK=$(git rev-parse HEAD)
+        echo "$CUR_COMMIT" > .upstream/last-built
+        echo "$CUR_FORK" > .upstream/last-fork
+        : > .upstream/pending
+
+        git add .upstream/last-built .upstream/last-fork .upstream/pending
+        if git diff --cached --quiet; then
+          echo "No changes to commit."
+          exit 0
         fi
+
+        git commit -q -m ".upstream: last-built -> ${CUR_COMMIT:0:10}, pending cleared" \
+          -m "Сборка ${RELEASE_TAG} включила все pending-коммиты, поэтому список очищен." \
+          -m "last-built, last-fork и pending обновлены одним коммитом."
+
+        for i in 1 2 3 4 5; do
+          if git push origin "HEAD:main"; then
+            echo "Pushed .upstream state to main"
+            exit 0
+          fi
+          echo "Push rejected (attempt $i), rebasing on origin/main"
+          git pull --rebase --autostash origin main
+        done
+
+        echo "::error::Не удалось отправить .upstream state после 5 попыток"
+        exit 1
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ env.RELEASE_TAG }}
+        name: Padavan ${{ env.RELEASE_TAG }}
+        target_commitish: main
+        body_path: CHANGELOG.md
+        files: release/*
+        make_latest: true
